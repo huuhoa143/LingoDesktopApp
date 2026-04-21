@@ -1,0 +1,312 @@
+name: Mirror FFmpeg
+
+# Re-distributes upstream FFmpeg binaries as a pinned, auditable GitHub Release
+# for consumption by the Lingo desktop CI. See FFMPEG_MIRROR.md for rationale.
+#
+# Usage: manual dispatch only. Supply:
+#   - version (e.g. 8.1)
+#   - 3 upstream URLs (arm64 zip, x64 zip, windows zip)
+#   - 4 expected SHA-256 values for the mac assets (2 ffmpeg + 2 ffprobe)
+#     Windows SHA-256 is computed from the download (gyan.dev rolls forward).
+#
+# SECURITY: All workflow_dispatch inputs are mapped through `env:` and
+# referenced as shell variables inside `run:` blocks. Never interpolate
+# `${{ inputs.* }}` directly into shell commands — that enables command
+# injection via crafted input values. See:
+# https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'FFmpeg version (e.g. 8.1)'
+        required: true
+        default: '8.1'
+      ffmpeg_arm64_url:
+        description: 'URL for macOS arm64 ffmpeg.zip (martin-riedl.de)'
+        required: true
+      ffprobe_arm64_url:
+        description: 'URL for macOS arm64 ffprobe.zip (martin-riedl.de)'
+        required: true
+      ffmpeg_x64_url:
+        description: 'URL for macOS x86_64 ffmpeg-<ver>.zip (evermeet.cx)'
+        required: true
+      ffprobe_x64_url:
+        description: 'URL for macOS x86_64 ffprobe-<ver>.zip (evermeet.cx)'
+        required: true
+      windows_url:
+        description: 'URL for Windows x86_64 zip (gyan.dev release-essentials)'
+        required: true
+      expected_sha_ffmpeg_arm64:
+        description: 'SHA-256 of ffmpeg_arm64_url'
+        required: true
+      expected_sha_ffprobe_arm64:
+        description: 'SHA-256 of ffprobe_arm64_url'
+        required: true
+      expected_sha_ffmpeg_x64:
+        description: 'SHA-256 of ffmpeg_x64_url'
+        required: true
+      expected_sha_ffprobe_x64:
+        description: 'SHA-256 of ffprobe_x64_url'
+        required: true
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    # Inputs are mapped to env vars here (single source of truth); shell
+    # `run:` blocks below only reference $VAR (never ${{ inputs.* }}).
+    env:
+      VERSION: ${{ inputs.version }}
+      FFMPEG_ARM64_URL: ${{ inputs.ffmpeg_arm64_url }}
+      FFPROBE_ARM64_URL: ${{ inputs.ffprobe_arm64_url }}
+      FFMPEG_X64_URL: ${{ inputs.ffmpeg_x64_url }}
+      FFPROBE_X64_URL: ${{ inputs.ffprobe_x64_url }}
+      WINDOWS_URL: ${{ inputs.windows_url }}
+      EXPECTED_SHA_FFMPEG_ARM64: ${{ inputs.expected_sha_ffmpeg_arm64 }}
+      EXPECTED_SHA_FFPROBE_ARM64: ${{ inputs.expected_sha_ffprobe_arm64 }}
+      EXPECTED_SHA_FFMPEG_X64: ${{ inputs.expected_sha_ffmpeg_x64 }}
+      EXPECTED_SHA_FFPROBE_X64: ${{ inputs.expected_sha_ffprobe_x64 }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          # Version must be a simple semver-ish string — reject anything that
+          # could break shell expansion or filenames.
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "Invalid version format: '$VERSION' (expected N.N or N.N.N)" >&2
+            exit 1
+          fi
+          # All URLs must be https://.
+          for url in "$FFMPEG_ARM64_URL" "$FFPROBE_ARM64_URL" "$FFMPEG_X64_URL" "$FFPROBE_X64_URL" "$WINDOWS_URL"; do
+            if ! echo "$url" | grep -qE '^https://'; then
+              echo "URL must use https://: '$url'" >&2
+              exit 1
+            fi
+          done
+          # Each SHA-256 must be 64 hex chars.
+          for sha in "$EXPECTED_SHA_FFMPEG_ARM64" "$EXPECTED_SHA_FFPROBE_ARM64" "$EXPECTED_SHA_FFMPEG_X64" "$EXPECTED_SHA_FFPROBE_X64"; do
+            if ! echo "$sha" | grep -qE '^[0-9a-f]{64}$'; then
+              echo "Invalid SHA-256 format: '$sha' (expected 64 lowercase hex chars)" >&2
+              exit 1
+            fi
+          done
+          echo "Inputs validated."
+
+      - name: Create workspace
+        run: mkdir -p mirror/downloads mirror/assets
+
+      # ---- Download + verify macOS arm64 ----
+      - name: Download macOS arm64 ffmpeg
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 300 \
+            -o downloads/ffmpeg-arm64.zip "$FFMPEG_ARM64_URL"
+          actual=$(sha256sum downloads/ffmpeg-arm64.zip | awk '{print $1}')
+          echo "expected: $EXPECTED_SHA_FFMPEG_ARM64"
+          echo "actual:   $actual"
+          [ "$actual" = "$EXPECTED_SHA_FFMPEG_ARM64" ] || { echo "SHA mismatch — upstream may have been tampered with." >&2; exit 1; }
+
+      - name: Download macOS arm64 ffprobe
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 300 \
+            -o downloads/ffprobe-arm64.zip "$FFPROBE_ARM64_URL"
+          actual=$(sha256sum downloads/ffprobe-arm64.zip | awk '{print $1}')
+          echo "expected: $EXPECTED_SHA_FFPROBE_ARM64"
+          echo "actual:   $actual"
+          [ "$actual" = "$EXPECTED_SHA_FFPROBE_ARM64" ] || { echo "SHA mismatch." >&2; exit 1; }
+
+      # ---- Download + verify macOS x86_64 ----
+      - name: Download macOS x86_64 ffmpeg
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 300 \
+            -o downloads/ffmpeg-x64.zip "$FFMPEG_X64_URL"
+          actual=$(sha256sum downloads/ffmpeg-x64.zip | awk '{print $1}')
+          echo "expected: $EXPECTED_SHA_FFMPEG_X64"
+          echo "actual:   $actual"
+          [ "$actual" = "$EXPECTED_SHA_FFMPEG_X64" ] || { echo "SHA mismatch." >&2; exit 1; }
+
+      - name: Download macOS x86_64 ffprobe
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 300 \
+            -o downloads/ffprobe-x64.zip "$FFPROBE_X64_URL"
+          actual=$(sha256sum downloads/ffprobe-x64.zip | awk '{print $1}')
+          echo "expected: $EXPECTED_SHA_FFPROBE_X64"
+          echo "actual:   $actual"
+          [ "$actual" = "$EXPECTED_SHA_FFPROBE_X64" ] || { echo "SHA mismatch." >&2; exit 1; }
+
+      # ---- Download Windows (no pinned hash — gyan.dev rolls forward;
+      # we compute and store the hash for downstream reproducibility) ----
+      - name: Download Windows x86_64 zip
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 600 \
+            -o downloads/windows.zip "$WINDOWS_URL"
+          actual=$(sha256sum downloads/windows.zip | awk '{print $1}')
+          echo "Windows zip SHA-256 (pin this for future reproducibility): $actual"
+          echo "WINDOWS_SHA=$actual" >> "$GITHUB_ENV"
+
+      # ---- Arch verification (critical — protects against upstream mix-up) ----
+      - name: Verify macOS arm64 arch
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          unzip -o -q downloads/ffmpeg-arm64.zip  -d /tmp/verify-ffmpeg-arm64
+          unzip -o -q downloads/ffprobe-arm64.zip -d /tmp/verify-ffprobe-arm64
+          for b in /tmp/verify-ffmpeg-arm64/ffmpeg /tmp/verify-ffprobe-arm64/ffprobe; do
+            if [ ! -f "$b" ]; then
+              echo "Expected binary not found at $b" >&2
+              ls -la "$(dirname "$b")" >&2
+              exit 1
+            fi
+            if ! file "$b" | grep -q 'arm64'; then
+              echo "Arch mismatch: $b is not arm64" >&2
+              file "$b" >&2
+              exit 1
+            fi
+          done
+          echo "macOS arm64 binaries: arch OK"
+
+      - name: Verify macOS x86_64 arch
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          unzip -o -q downloads/ffmpeg-x64.zip  -d /tmp/verify-ffmpeg-x64
+          unzip -o -q downloads/ffprobe-x64.zip -d /tmp/verify-ffprobe-x64
+          for b in /tmp/verify-ffmpeg-x64/ffmpeg /tmp/verify-ffprobe-x64/ffprobe; do
+            if [ ! -f "$b" ]; then
+              echo "Expected binary not found at $b" >&2
+              ls -la "$(dirname "$b")" >&2
+              exit 1
+            fi
+            if ! file "$b" | grep -q 'x86_64'; then
+              echo "Arch mismatch: $b is not x86_64" >&2
+              file "$b" >&2
+              exit 1
+            fi
+          done
+          echo "macOS x86_64 binaries: arch OK"
+
+      - name: Verify Windows arch (PE32+)
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          # Windows release-essentials archive is a single zip containing
+          # bin/ffmpeg.exe and bin/ffprobe.exe. Extract and check both exist.
+          unzip -o -q downloads/windows.zip -d /tmp/verify-win
+          found=0
+          for b in $(find /tmp/verify-win -type f \( -name 'ffmpeg.exe' -o -name 'ffprobe.exe' \)); do
+            if ! file "$b" | grep -qE 'PE32\+.*Windows'; then
+              echo "Arch mismatch: $b is not a Windows PE32+ binary" >&2
+              file "$b" >&2
+              exit 1
+            fi
+            found=$((found + 1))
+          done
+          if [ "$found" -lt 2 ]; then
+            echo "Expected both ffmpeg.exe and ffprobe.exe, found $found" >&2
+            find /tmp/verify-win -type f >&2
+            exit 1
+          fi
+          echo "Windows binaries: arch OK ($found files)"
+
+      # ---- Rename to convention + generate .sha256 files ----
+      - name: Rename assets + generate checksums
+        working-directory: mirror
+        run: |
+          set -euo pipefail
+          cp downloads/ffmpeg-arm64.zip  "assets/ffmpeg-${VERSION}-macos-arm64.zip"
+          cp downloads/ffprobe-arm64.zip "assets/ffprobe-${VERSION}-macos-arm64.zip"
+          cp downloads/ffmpeg-x64.zip    "assets/ffmpeg-${VERSION}-macos-x86_64.zip"
+          cp downloads/ffprobe-x64.zip   "assets/ffprobe-${VERSION}-macos-x86_64.zip"
+          cp downloads/windows.zip       "assets/ffmpeg-${VERSION}-windows-x86_64.zip"
+          cd assets
+          for f in *.zip; do
+            # Standard sha256sum format: "<hash>  <filename>"
+            sha256sum "$f" > "${f}.sha256"
+          done
+          ls -la
+
+      # ---- Metadata / versions.txt for audit trail ----
+      - name: Generate versions.txt
+        working-directory: mirror/assets
+        run: |
+          set -euo pipefail
+          {
+            echo "# Lingo FFmpeg mirror — version ${VERSION}"
+            echo "# Mirrored at: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "# Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "## Upstream sources"
+            echo ""
+            printf "ffmpeg-%s-macos-arm64.zip\tsource=%s\tsha256=%s\n"    "$VERSION" "$FFMPEG_ARM64_URL"   "$EXPECTED_SHA_FFMPEG_ARM64"
+            printf "ffprobe-%s-macos-arm64.zip\tsource=%s\tsha256=%s\n"   "$VERSION" "$FFPROBE_ARM64_URL"  "$EXPECTED_SHA_FFPROBE_ARM64"
+            printf "ffmpeg-%s-macos-x86_64.zip\tsource=%s\tsha256=%s\n"   "$VERSION" "$FFMPEG_X64_URL"     "$EXPECTED_SHA_FFMPEG_X64"
+            printf "ffprobe-%s-macos-x86_64.zip\tsource=%s\tsha256=%s\n"  "$VERSION" "$FFPROBE_X64_URL"    "$EXPECTED_SHA_FFPROBE_X64"
+            printf "ffmpeg-%s-windows-x86_64.zip\tsource=%s\tsha256=%s\n" "$VERSION" "$WINDOWS_URL"        "$WINDOWS_SHA"
+          } > versions.txt
+          cat versions.txt
+
+      # ---- Publish release ----
+      - name: Create release + upload assets
+        working-directory: mirror/assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ffmpeg-${VERSION}"
+          # Body written via heredoc (not interpolated) to keep user input out
+          # of the gh CLI command line.
+          BODY_FILE=$(mktemp)
+          {
+            echo "FFmpeg ${VERSION} — binary mirror"
+            echo ""
+            echo "Re-distribution of upstream FFmpeg \`${VERSION}\` pre-built binaries,"
+            echo "used by the Lingo desktop CI build. Not intended for end-user download;"
+            echo "binaries are bundled inside the Lingo desktop app itself."
+            echo ""
+            echo "### Upstream sources"
+            echo ""
+            echo "- macOS arm64: ${FFMPEG_ARM64_URL}"
+            echo "- macOS x86_64: ${FFMPEG_X64_URL}"
+            echo "- Windows x86_64: ${WINDOWS_URL}"
+            echo ""
+            echo "### License"
+            echo ""
+            echo "FFmpeg is licensed under **LGPL v2.1 or later**. See"
+            echo "[FFMPEG_MIRROR.md](../../blob/main/FFMPEG_MIRROR.md) and"
+            echo "https://www.ffmpeg.org/legal.html for details."
+            echo ""
+            echo "### Integrity"
+            echo ""
+            echo "Each \`.zip\` has a matching \`.zip.sha256\` file. \`versions.txt\`"
+            echo "lists upstream URLs and expected hashes for audit."
+          } > "$BODY_FILE"
+
+          # If a release with this tag already exists, replace assets;
+          # otherwise create it fresh.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists — uploading assets with --clobber"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber *.zip *.sha256 versions.txt
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "FFmpeg ${VERSION} mirror" \
+              --notes-file "$BODY_FILE" \
+              *.zip *.sha256 versions.txt
+          fi
+          echo ""
+          echo "Release URL: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
